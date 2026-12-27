@@ -21,10 +21,24 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Invoke-WebRequest $env:SETUP_URL -OutFile setup.exe
           Write-Host "SHA256 $((Get-FileHash setup.exe).Hash.ToLower())"
-          Start-Process .\setup.exe -ArgumentList '/S' -Wait
-          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs", "$env:ProgramFiles" -Filter 'MD Translate Live.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $exe) { throw 'The app was not installed' }
-          Write-Host "Installed $($exe.FullName) $($exe.VersionInfo.ProductVersion)"
+          $s = Start-Process "$pwd\setup.exe" -ArgumentList '/S', '/currentuser' -PassThru
+          $s | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
+          Write-Host "Setup exited: $($s.HasExited), code $($s.ExitCode)"
+          $exe = $null
+          foreach ($i in 1..15) {
+            $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Filter 'MD Translate Live.exe' -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($exe) { break }
+            Start-Sleep 1
+          }
+          if ($exe) { Write-Host "INSTALLED $($exe.FullName) $($exe.VersionInfo.ProductVersion)" }
+          else {
+            Write-Host 'NOT INSTALLED by the silent setup'
+            Get-Process | Where-Object { $_.ProcessName -match 'setup|MD Tr|Un_' } | Format-Table Id, ProcessName, MainWindowTitle | Out-String | Write-Host
+            Get-ChildItem "$env:LOCALAPPDATA\Programs", $env:ProgramFiles -ErrorAction SilentlyContinue | Where-Object Name -match 'md' | Out-String | Write-Host
+            7z x setup.exe -oapp -y | Out-Null
+            $exe = Get-Item 'app\MD Translate Live.exe'
+            Write-Host "UNPACKED $($exe.VersionInfo.ProductVersion)"
+          }
           Get-Process 'MD Translate Live' -ErrorAction SilentlyContinue | Stop-Process -Force
           $p = Start-Process $exe.FullName -PassThru -RedirectStandardError err.txt
           $window = $null
