@@ -1,5 +1,5 @@
 name: Windows open test
-# Installs the given setup file on a clean Windows machine and checks that the app shows a window.
+# On a clean Windows machine: clicks through the given setup file, and opens the packaged app to check that it shows a window.
 on:
   workflow_dispatch:
     inputs:
@@ -9,11 +9,11 @@ on:
 permissions:
   contents: read
 jobs:
-  open:
+  open-app:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 8
     steps:
-      - name: Install and open
+      - name: Open the packaged app
         shell: pwsh
         env:
           SETUP_URL: ${{ inputs.url }}
@@ -21,45 +21,66 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Invoke-WebRequest $env:SETUP_URL -OutFile setup.exe
           Write-Host "SHA256 $((Get-FileHash setup.exe).Hash.ToLower())"
-          $s = Start-Process "$pwd\setup.exe" -ArgumentList '/S', '/currentuser' -PassThru
-          $s | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
-          Write-Host "Setup exited: $($s.HasExited), code $($s.ExitCode)"
-          $exe = $null
-          foreach ($i in 1..15) {
-            $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Filter 'MD Translate Live.exe' -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($exe) { break }
-            Start-Sleep 1
-          }
-          if ($exe) { Write-Host "INSTALLED $($exe.FullName) $($exe.VersionInfo.ProductVersion)" }
-          else {
-            Write-Host 'NOT INSTALLED by the silent setup'
-            Get-Process | Where-Object { $_.ProcessName -match 'setup|MD Tr|Un_' } | Format-Table Id, ProcessName, MainWindowTitle | Out-String | Write-Host
-            Get-ChildItem "$env:LOCALAPPDATA\Programs", $env:ProgramFiles -ErrorAction SilentlyContinue | Where-Object Name -match 'md' | Out-String | Write-Host
-            7z x setup.exe -oapp -y | Out-Null
-            $exe = Get-Item 'app\MD Translate Live.exe'
-            Write-Host "UNPACKED $($exe.VersionInfo.ProductVersion)"
-          }
-          Get-Process 'MD Translate Live' -ErrorAction SilentlyContinue | Stop-Process -Force
+          7z x setup.exe -ostage -y | Out-Null
+          $inner = Get-ChildItem stage -Filter 'app-64.7z' -Recurse -Force | Select-Object -First 1
+          if ($inner) { 7z x $inner.FullName -oapp -y | Out-Null } else { Rename-Item stage app }
+          $exe = Get-Item 'app\MD Translate Live.exe'
+          Write-Host "APP VERSION $($exe.VersionInfo.ProductVersion)"
           $p = Start-Process $exe.FullName -PassThru -RedirectStandardError err.txt
+          $null = $p.Handle
           $window = $null
           foreach ($i in 1..30) {
             Start-Sleep 1
             $window = Get-Process 'MD Translate Live' -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
             if ($window -or $p.HasExited) { break }
           }
-          Get-Content err.txt -ErrorAction SilentlyContinue | Select-Object -First 10
-          if (-not $window) { throw "No window. Exited: $($p.HasExited), code $($p.ExitCode)" }
-          Start-Sleep 5
-          if ($p.HasExited) { throw 'The app opened and then closed' }
-          Write-Host "WINDOW OPEN: '$($window.MainWindowTitle)'"
+          Get-Content err.txt -ErrorAction SilentlyContinue | Select-Object -First 10 | ForEach-Object { Write-Host "STDERR $_" }
+          if (-not $window) { Write-Host "RESULT: NO WINDOW. Exited: $($p.HasExited), code $($p.ExitCode)"; exit 1 }
+          Start-Sleep 6
+          if ($p.HasExited) { Write-Host 'RESULT: OPENED, THEN CLOSED'; exit 1 }
+          Write-Host "RESULT: WINDOW OPEN '$($window.MainWindowTitle)'"
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
           $img = New-Object System.Drawing.Bitmap $b.Width, $b.Height
           [System.Drawing.Graphics]::FromImage($img).CopyFromScreen(0, 0, 0, 0, $img.Size)
-          $img.Save("$pwd\screen.png")
+          $img.Save("$pwd\app.png")
       - uses: actions/upload-artifact@v4
         if: always()
-        with:
-          name: screen
-          path: screen.png
-          if-no-files-found: ignore
+        with: { name: app, path: app.png, if-no-files-found: ignore }
+
+  setup-wizard:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Click through the setup wizard
+        shell: pwsh
+        env:
+          SETUP_URL: ${{ inputs.url }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Snap($name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $img = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($img).CopyFromScreen(0, 0, 0, 0, $img.Size)
+            $img.Save("$pwd\$name.png")
+          }
+          Invoke-WebRequest $env:SETUP_URL -OutFile setup.exe
+          $s = Start-Process "$pwd\setup.exe" -PassThru
+          $null = $s.Handle
+          Start-Sleep 10; Snap 'setup-1'
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($i in 2..4) {
+            if ($s.HasExited) { break }
+            $null = $shell.AppActivate($s.Id); Start-Sleep 1
+            $shell.SendKeys('{ENTER}'); Start-Sleep 12; Snap "setup-$i"
+          }
+          Start-Sleep 5
+          Write-Host "SETUP exited: $($s.HasExited), code $($s.ExitCode)"
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs", $env:ProgramFiles -Filter 'MD Translate Live.exe' -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+          Write-Host "SETUP installed: $($exe.FullName) $($exe.VersionInfo.ProductVersion)"
+          Get-Process | Where-Object MainWindowTitle | ForEach-Object { Write-Host "WINDOW $($_.ProcessName): $($_.MainWindowTitle)" }
+          if (-not $exe) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: setup, path: setup-*.png, if-no-files-found: ignore }
